@@ -1,0 +1,173 @@
+name: release
+
+# Self-contained release pipeline for bb-drive-updates ONLY.
+# This workflow NEVER checks out or modifies any other repository.
+#
+# How it works:
+#   1. You build the game locally with the existing scripts
+#      (windows/build.ps1, android/build-apk.ps1) and commit the binaries
+#      into  artifacts/  in THIS repository:
+#          artifacts/B_B_2D_DRIVE_Setup.exe
+#          artifacts/B_B_2D_DRIVE.apk
+#   2. Push a tag  v0.8.0  (or run the workflow manually via workflow_dispatch).
+#   3. The workflow verifies both artifacts exist and are non-empty,
+#      computes SHA-256 + sizes, signs update.json (Ed25519), creates the
+#      GitHub Release with the artifacts, deploys the manifest to Pages,
+#      and verifies it over HTTPS.
+#
+# If either artifact is missing the job fails BEFORE any manifest or
+# release is published — a manifest never advertises a missing file.
+#
+# Required secret:
+#   BB_UPDATE_SIGNING_KEY_JWK  (Ed25519 private key, JWK JSON)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without leading v, e.g. 0.8.0'
+        required: true
+      mandatory:
+        description: 'Mark update as mandatory'
+        required: false
+        default: 'false'
+      min_supported:
+        description: 'Minimum supported version'
+        required: false
+        default: '0.7'
+      notes:
+        description: 'Release notes'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout bb-drive-updates
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ver="${{ inputs.version }}"
+          else
+            ver="${GITHUB_REF_NAME#v}"
+          fi
+          echo "TAG_VER=$ver" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "RELEASE_TAG=v${ver}" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          fi
+          # versionCode heuristic: major*10000 + minor*100 + patch
+          IFS=. read -r maj min pat <<< "$ver"
+          echo "VERSION_CODE=$((maj*10000 + min*100 + pat))" >> "$GITHUB_ENV"
+
+      - name: Verify release artifacts exist and are non-empty
+        run: |
+          set -e
+          win="artifacts/B_B_2D_DRIVE_Setup.exe"
+          apk="artifacts/B_B_2D_DRIVE.apk"
+          for f in "$win" "$apk"; do
+            if [ ! -f "$f" ]; then echo "MISSING artifact: $f"; exit 1; fi
+            if [ ! -s "$f" ]; then echo "EMPTY artifact: $f"; exit 1; fi
+          done
+          # Basic sanity: PE header for the installer, ZIP magic for the APK
+          head -c2 "$win" | grep -q "MZ" || { echo "Setup.exe is not a PE file"; exit 1; }
+          head -c2 "$apk" | grep -q "PK" || { echo "APK is not a ZIP file"; exit 1; }
+          echo "Artifacts verified:"
+          ls -la "$win" "$apk"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Compute hashes + sizes
+        run: |
+          set -e
+          wh=$(sha256sum "artifacts/B_B_2D_DRIVE_Setup.exe" | cut -d' ' -f1)
+          ws=$(stat -c%s "artifacts/B_B_2D_DRIVE_Setup.exe")
+          ah=$(sha256sum "artifacts/B_B_2D_DRIVE.apk" | cut -d' ' -f1)
+          as=$(stat -c%s "artifacts/B_B_2D_DRIVE.apk")
+          {
+            echo "WIN_SHA256=$wh"; echo "WIN_SIZE=$ws"
+            echo "APK_SHA256=$ah"; echo "APK_SIZE=$as"
+          } >> "$GITHUB_ENV"
+
+      - name: Generate + sign update.json
+        env:
+          BB_UPDATE_SIGNING_KEY_JWK: ${{ secrets.BB_UPDATE_SIGNING_KEY_JWK }}
+          MIN_SUPPORTED: ${{ inputs.min_supported || '0.7' }}
+          MANDATORY: ${{ inputs.mandatory || 'false' }}
+          NOTES: ${{ inputs.notes || github.event.head_commit.message || '' }}
+        run: |
+          set -e
+          node tools/make-manifest.mjs \
+            --version "$TAG_VER" \
+            --version-code "$VERSION_CODE" \
+            --min-supported "$MIN_SUPPORTED" \
+            --mandatory "$MANDATORY" \
+            --notes "$NOTES" \
+            --channel stable \
+            --win-url "${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/B_B_2D_DRIVE_v${TAG_VER}_Setup.exe" \
+            --win-sha "$WIN_SHA256" --win-size "$WIN_SIZE" \
+            --apk-url "${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/B_B_2D_DRIVE_v${TAG_VER}.apk" \
+            --apk-sha "$APK_SHA256" --apk-size "$APK_SIZE" \
+            --out update.json
+
+      - name: Stage release assets with versioned names
+        run: |
+          set -e
+          mkdir -p release
+          cp "artifacts/B_B_2D_DRIVE_Setup.exe" "release/B_B_2D_DRIVE_v${TAG_VER}_Setup.exe"
+          cp "artifacts/B_B_2D_DRIVE.apk" "release/B_B_2D_DRIVE_v${TAG_VER}.apk"
+          ls -la release/
+
+      - name: Create GitHub Release + upload artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release create "$RELEASE_TAG" \
+            --title "B&B 2D DRIVE $RELEASE_TAG" \
+            --notes "Automated release $RELEASE_TAG" \
+            release/*
+
+      - name: Publish manifest to GitHub Pages
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf site && mkdir -p site
+          cp update.json site/update.json
+          touch site/.nojekyll
+          cd site
+          git init -b gh-pages
+          git add -A
+          git commit -m "deploy manifest ${TAG_VER}"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
+
+      - name: Verify manifest is live over HTTPS
+        run: |
+          set -e
+          url="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/update.json"
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$url" -o /tmp/update.json; then
+              echo "Manifest live at $url"
+              head -c 400 /tmp/update.json
+              exit 0
+            fi
+            echo "attempt $i failed, retrying in 20s"
+            sleep 20
+          done
+          echo "Manifest not reachable — check GitHub Pages settings (Source: gh-pages branch)."
+          exit 1

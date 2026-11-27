@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bb-drive-updates/update.schema.json",
+  "title": "B&B 2D DRIVE update manifest",
+  "type": "object",
+  "required": ["schemaVersion", "latestVersion", "versionCode", "minimumSupportedVersion",
+    "releaseNotes", "mandatoryUpdate", "releaseDate", "channel", "platforms", "signature"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "latestVersion": { "type": "string", "pattern": "^\\d+\\.\\d+(\\.\\d+)?$" },
+    "versionCode": { "type": "integer", "minimum": 1 },
+    "minimumSupportedVersion": { "type": "string" },
+    "releaseNotes": { "type": "string" },
+    "mandatoryUpdate": { "type": "boolean" },
+    "releaseDate": { "type": "string", "format": "date-time" },
+    "channel": { "type": "string", "enum": ["stable", "beta"] },
+    "allowDowngrade": { "type": "boolean", "default": false },
+    "platforms": {
+      "type": "object",
+      "properties": {
+        "windows": { "$ref": "#/$defs/artifact" },
+        "android": {
+          "allOf": [{ "$ref": "#/$defs/artifact" }],
+          "properties": { "packageId": { "type": "string" } }
+        }
+      },
+      "additionalProperties": { "$ref": "#/$defs/artifact" }
+    },
+    "signature": { "type": "string", "description": "Ed25519 detached signature (base64) over canonical JSON of all fields except signature" }
+  },
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "required": ["url", "size", "sha256"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^https://" },
+        "size": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        "packageId": { "type": "string" }
+      }
+    }
+  }
+}
